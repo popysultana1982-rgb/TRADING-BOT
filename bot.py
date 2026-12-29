@@ -148,7 +148,7 @@ async def ask_gemini(prompt: str, chart_context: str = "", image_base64: str = "
         clean_b64 = image_base64.split(",", 1)[-1]
         parts.append({"inline_data": {"mime_type": image_mime or "image/jpeg", "data": clean_b64}})
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key={GEMINI_API_KEY}"
     payload = {"contents": [{"parts": parts}]}
     try:
         async with httpx.AsyncClient(timeout=35) as client:
