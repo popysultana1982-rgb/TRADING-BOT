@@ -363,26 +363,49 @@ async def api_tts(req: TTSReq):
     voice = "bn-BD-NabanitaNeural" if req.gender == "female" else "bn-BD-PradeepNeural"
     pct = int((max(0.7, min(1.4, req.rate)) - 1.0) * 100)
     rate_str = f"+{pct}%" if pct >= 0 else f"{pct}%"
+    clean_text = req.text.replace("*", "").replace("#", "").replace("`", "").strip()[:700]
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="Empty text")
+
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
     tmp.close()
+
+    # 1) Try Edge-TTS first (most natural Bengali female/male voice)
+    tts_ok = False
     try:
-        clean_text = req.text.replace("*", "").replace("#", "").replace("`", "").strip()[:700]
         communicate = edge_tts.Communicate(clean_text, voice, rate=rate_str)
         await communicate.save(tmp.name)
-
-        def iterfile():
-            try:
-                with open(tmp.name, "rb") as f:
-                    yield from f
-            finally:
-                if os.path.exists(tmp.name):
-                    os.unlink(tmp.name)
-
-        return StreamingResponse(iterfile(), media_type="audio/mpeg")
+        if os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 200:
+            tts_ok = True
     except Exception as e:
+        logger.warning("edge-tts failed (%s), switching to gTTS Bengali fallback...", e)
+
+    # 2) Guaranteed Bengali fallback using gTTS (no 403 block on Render)
+    if not tts_ok:
+        try:
+            from gtts import gTTS
+            def _make_gtts():
+                gTTS(text=clean_text, lang="bn", slow=False).save(tmp.name)
+            await asyncio.to_thread(_make_gtts)
+            if os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 200:
+                tts_ok = True
+        except Exception as e:
+            logger.error("gTTS fallback also failed: %s", e)
+
+    if not tts_ok:
         if os.path.exists(tmp.name):
             os.unlink(tmp.name)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="All Bengali TTS engines failed")
+
+    def iterfile():
+        try:
+            with open(tmp.name, "rb") as f:
+                yield from f
+        finally:
+            if os.path.exists(tmp.name):
+                os.unlink(tmp.name)
+
+    return StreamingResponse(iterfile(), media_type="audio/mpeg")
 
 
 class AlertReq(BaseModel):
@@ -461,4 +484,3 @@ if __name__ == "__main__":
     import uvicorn
     port = int(os.getenv("PORT", "8000"))
     uvicorn.run("bot:app", host="0.0.0.0", port=port)
-
