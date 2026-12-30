@@ -38,8 +38,8 @@ tg_app: Optional[Application] = None
 
 # Smart caches
 CANDLE_CACHE: Dict[str, Dict[str, Any]] = {}
-CANDLE_TTL_SEC = 45
-BINANCE_TTL_SEC = 10
+CANDLE_TTL_SEC = 15
+BINANCE_TTL_SEC = 3
 NEWS_CACHE: Dict[str, Any] = {"ts": 0, "items": []}
 NEWS_TTL_SEC = 1800  # 30 minutes
 
@@ -49,6 +49,7 @@ BINANCE_MAP = {
     "SOL/USD": "SOLUSDT",
     "BNB/USD": "BNBUSDT",
     "XRP/USD": "XRPUSDT",
+    "XAU/USD": "PAXGUSDT",
 }
 BINANCE_INTERVAL_MAP = {
     "1min": "1m", "5min": "5m", "15min": "15m",
@@ -358,7 +359,7 @@ async def alert_watcher_loop():
                             cur.execute("UPDATE price_alerts SET triggered = TRUE WHERE id = %s", (a["id"],))
                         conn.commit()
                     await tg_app.bot.send_message(
-                        chat_id=8919985167,
+                        chat_id=OWNER_CHAT_ID,
                         text=f"🔔 Price Alert!\nপেয়ার: {sym}\nদাম: {last_p}\nটার্গেট: {a['condition']} {target}"
                     )
         except Exception as e:
