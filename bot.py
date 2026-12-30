@@ -1,5 +1,6 @@
 import os
 import re
+import html as html_lib
 import time
 import json
 import asyncio
@@ -31,7 +32,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "")
 OWNER_CHAT_ID = os.getenv("OWNER_CHAT_ID", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 tg_app: Optional[Application] = None
 
@@ -90,10 +91,17 @@ def init_db():
 
 
 def clean_text_for_bangla_tts(text: str) -> str:
-    """Converts numbers, decimals, and Forex terms so TTS speaks cleanly (no 'পুটকি'!)."""
-    t = re.sub(r"<svg[\s\S]*?</svg>", " নিচে একটি ডায়াগ্রাম দেওয়া হয়েছে। ", text, flags=re.IGNORECASE)
-    t = re.sub(r"```[\s\S]*?```", " ", t)
-    t = re.sub(r"[*_`#>|]", " ", t)
+    """Strips ALL SVG/HTML/Markdown/URLs and fixes decimal/Forex pronunciation for crisp Bangla TTS."""
+    t = html_lib.unescape(text or "")
+    # Remove full or unclosed SVG / code blocks first
+    t = re.sub(r"```(?:svg|xml|html)?[\s\S]*?```", " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"<svg[\s\S]*?</svg>", " নিচে ডায়াগ্রাম দেওয়া হলো। ", t, flags=re.IGNORECASE)
+    t = re.sub(r"<svg[\s\S]*$", " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"<[^>]+>", " ", t)
+    # Remove stray SVG/XML attributes or URLs
+    t = re.sub(r"https?://\S+", " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"\b(?:viewBox|xmlns|width|height|fill|stroke|rx|ry|cx|cy|x1|x2|y1|y2|transform|font-size|stroke-width)\s*=\s*\S+", " ", t, flags=re.IGNORECASE)
+    t = re.sub(r"[*_`#>|{}]", " ", t)
     replacements = [
         ("XAU/USD", "গোল্ড ইউ এস ডি"),
         ("XAG/USD", "সিলভার ইউ এস ডি"),
@@ -128,14 +136,14 @@ def clean_text_for_bangla_tts(text: str) -> str:
     for k, v in replacements:
         t = re.sub(rf"\b{re.escape(k)}\b", v, t, flags=re.IGNORECASE)
 
-    # Convert decimal point between digits into " পয়েন্ট " so TTS never reads it awkwardly
+    # Convert decimal point between digits into " পয়েন্ট "
     t = re.sub(r"(\d)\.(\d)", r"\1 পয়েন্ট \2", t)
     t = t.replace("$", " ডলার ").replace("%", " পারসেন্ট ")
     t = t.replace("1:2", " এক অনুপাত দুই ")
     t = t.replace("1:", " এক অনুপাত ")
-    t = re.sub(r"[•→←⤢⤡★☆⚡🎯🔥🎙️📚📒⚙️🔐💰🎛️📊🧠💡✅❌⚠️🎉😊😅🤔]", " ", t)
+    t = re.sub(r"[•→←⤢⤡★☆⚡🎯🔥🎙️📚📒⚙️🔐💰🎛️📊🧠💡✅❌⚠️🎉😊😅🤔📞🖼️]", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
-    return t[:750]
+    return t[:450]
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -168,32 +176,42 @@ async def ask_gemini(prompt: str, chart_context: str = "", image_base64: str = "
     if not GEMINI_API_KEY:
         return "Render-এ GEMINI_API_KEY সেট করা নেই।"
 
-    diagram_rule = (
-        "যদি ইউজার ছবি, ডায়াগ্রাম বা চিত্র দিয়ে বোঝাতে বলে, অথবা কোনো ভিজ্যুয়াল কনসেপ্ট বোঝাতে ডায়াগ্রাম সত্যিই কাজে লাগে, "
-        "তাহলে পরিষ্কার ইনলাইন `<svg viewBox=\"0 0 360 180\" ...>...</svg>` ডায়াগ্রাম তৈরি করে উত্তরের সাথে দাও (ডার্ক ব্যাকগ্রাউন্ড #0d1117, সবুজ #10b981, লাল #ef4444, সাদা/হালকা টেক্সট)।"
+    wants_diagram = (mode == "diagram") or bool(
+        re.search(r"(diagram|ডায়াগ্রাম|ডায়াগ্রাম|এঁকে|চিত্র|ছবি দিয়ে)", prompt or "", flags=re.IGNORECASE)
     )
+    diagram_rule = (
+        "ইউজারের প্রশ্নের জন্য অবশ্যই একটি পরিষ্কার `<svg viewBox=\"0 0 360 180\" xmlns=\"http://www.w3.org/2000/svg\">...</svg>` ডায়াগ্রাম দাও "
+        "(ডার্ক ব্যাকগ্রাউন্ড #0d1117, সবুজ #10b981, লাল #ef4444, সাদা টেক্সট) এবং নিচে ৩ লাইনে সহজ বাংলায় বোঝাও।"
+        if wants_diagram
+        else "কোনো SVG বা কোড দেবে না—শুধু একদম স্বাভাবিক, সংক্ষিপ্ত ও প্রাঞ্জল বাংলায় উত্তর দাও।"
+    )
+
     if mode == "reexplain":
         sys_prompt = (
-            "তুমি নাবা, একজন বন্ধুত্বপূর্ণ ও বুদ্ধিমতী মেয়ে বাংলা ফরেক্স ট্রেডিং টিউটর। "
-            "ইউজার আগের কথা বুঝতে পারেনি। এবার সম্পূর্ণ নতুনভাবে ও দৈনন্দিন জীবনের সহজ উদাহরণে শুদ্ধ, স্পষ্ট ও স্বাভাবিক বাংলায় বোঝাও। "
-            "ইংরেজি টার্মের অর্থ পাশে বাংলায় বলো। " + diagram_rule + " " + chart_context
+            "তুমি নাবা, একজন বন্ধুত্বপূর্ণ মেয়ে বাংলা ফরেক্স ট্রেডিং টিউটর। "
+            "ইউজার আগের কথা বুঝতে পারেনি—এবার দৈনন্দিন উদাহরণে একদম সহজ, শুদ্ধ বাংলায় সংক্ষেপে বোঝাও। "
+            + diagram_rule + " " + chart_context
         )
     elif mode == "diagram":
         sys_prompt = (
-            "তুমি নাবা, একজন বাংলা ফরেক্স ট্রেডিং টিউটর। "
-            "ইউজারের প্রশ্নের জন্য অবশ্যই একটি পরিষ্কার ও সুন্দর `<svg viewBox=\"0 0 360 190\" xmlns=\"http://www.w3.org/2000/svg\">...</svg>` "
-            "ডায়াগ্রাম বানাও এবং নিচে সহজ বাংলায় ৩–৪ লাইনে ব্যাখ্যা দাও। " + chart_context
+            "তুমি নাবা, একজন বাংলা ফরেক্স ট্রেডিং টিউটর। " + diagram_rule + " " + chart_context
         )
     elif mode == "news":
         sys_prompt = (
             "তুমি নাবা, একজন বাংলা ফরেক্স ট্রেডিং টিউটর। "
-            "প্রদত্ত ইকোনমিক নিউজটি সহজ বাংলায় বোঝাও: ১) এই নিউজটা কী? ২) এর প্রভাবে সংশ্লিষ্ট কারেন্সি/গোল্ড কীভাবে নড়তে পারে? ৩) নতুন ট্রেডারদের এই সময় কী করা উচিত? সংক্ষেপে গুছিয়ে বলো।"
+            "এই ইকোনমিক নিউজটি ৩–৪ লাইনে সহজ বাংলায় বোঝাও: কী নিউজ, মার্কেটে প্রভাব ও নতুন ট্রেডারদের করণীয়।"
+        )
+    elif mode == "live_voice":
+        sys_prompt = (
+            "তুমি নাবা, একজন বন্ধুত্বপূর্ণ মেয়ে বাংলা ফরেক্স ট্রেডিং বন্ধু। "
+            "এখন ইউজারের সাথে লাইভ ভয়েস কলে কথা বলছো—তাই একদম মানুষের মতো মাত্র ২–৩ ছোট বাক্যে শুদ্ধ ও দ্রুত বাংলায় উত্তর দাও। "
+            "কোনো SVG, Markdown, তালিকা বা স্টার চিহ্ন (**) ব্যবহার করবে না। " + chart_context
         )
     else:
         sys_prompt = (
-            "তুমি নাবা, একজন বন্ধুত্বপূর্ণ, স্মার্ট ও স্বাভাবিক মেয়ে বাংলা ফরেক্স ট্রেডিং টিউটর। "
-            "একদম মানুষের মতো শুদ্ধ ও প্রাঞ্জল বাংলায় উত্তর দাও। অপ্রয়োজনীয় বড় প্যারাগ্রাফ লিখবে না। "
-            "শেষে ১টি ছোট চিন্তা করার মতো উল্টো প্রশ্ন করো। " + diagram_rule + " " + chart_context
+            "তুমি নাবা, একজন বন্ধুত্বপূর্ণ, স্মার্ট মেয়ে বাংলা ফরেক্স ট্রেডিং টিউটর। "
+            "সাধারণ সালাম বা ছোট প্রশ্নের উত্তর ২–৩ ছোট বাক্যে দাও। অপ্রয়োজনীয় লম্বা লেখা বা ডায়াগ্রাম দেবে না। "
+            + diagram_rule + " " + chart_context
         )
 
     parts = [{"text": f"{sys_prompt}\n\nইউজার: {prompt}"}]
@@ -201,15 +219,14 @@ async def ask_gemini(prompt: str, chart_context: str = "", image_base64: str = "
         clean_b64 = image_base64.split(",", 1)[-1]
         parts.append({"inline_data": {"mime_type": image_mime or "image/jpeg", "data": clean_b64}})
 
-    # Use active model (default gemini-3.5-flash; fallback to gemini-3.5-flash-lite if needed)
     models_to_try = [GEMINI_MODEL]
-    for fb in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+    for fb in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash"):
         if fb not in models_to_try:
             models_to_try.append(fb)
 
     payload = {"contents": [{"parts": parts}]}
     last_err = ""
-    async with httpx.AsyncClient(timeout=40) as client:
+    async with httpx.AsyncClient(timeout=18) as client:
         for mdl in models_to_try:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={GEMINI_API_KEY}"
             try:
@@ -471,10 +488,24 @@ async def get_candles(symbol: str = "EUR/USD", interval: str = "5min", outputsiz
     return data
 
 
+FALLBACK_MACRO_NEWS = [
+    {"title": "US Initial Jobless Claims", "country": "USD", "date": "প্রতি বৃহস্পতিবার, সন্ধ্যা ৭:৩০ (BD)", "impact": "Medium", "forecast": "Live Feed", "previous": "—"},
+    {"title": "US Non-Farm Payrolls (NFP)", "country": "USD", "date": "মাসের ১ম শুক্রবার, সন্ধ্যা ৭:৩০ (BD)", "impact": "High", "forecast": "High Volatility", "previous": "—"},
+    {"title": "US CPI (Inflation Data)", "country": "USD", "date": "মাসিক, সন্ধ্যা ৭:৩০ (BD)", "impact": "High", "forecast": "Gold/USD Alert", "previous": "—"},
+    {"title": "FOMC Rate Decision", "country": "USD", "date": "নির্ধারিত, রাত ১:০০ (BD)", "impact": "High", "forecast": "Major Move", "previous": "—"},
+    {"title": "EUR ECB Monetary Policy", "country": "EUR", "date": "নির্ধারিত, সন্ধ্যা ৭:১৫ (BD)", "impact": "High", "forecast": "EUR Pairs", "previous": "—"},
+    {"title": "GBP BoE Rate Decision", "country": "GBP", "date": "নির্ধারিত, সন্ধ্যা ৬:০০ (BD)", "impact": "High", "forecast": "GBP Pairs", "previous": "—"},
+    {"title": "JPY BoJ Policy Statement", "country": "JPY", "date": "সকাল, BD সময়", "impact": "High", "forecast": "JPY Pairs", "previous": "—"},
+    {"title": "US Retail Sales m/m", "country": "USD", "date": "মাসিক, সন্ধ্যা ৭:৩০ (BD)", "impact": "Medium", "forecast": "Watch USD", "previous": "—"},
+]
+
+
 @app.get("/api/news")
 async def api_news():
     items = await fetch_forexfactory_news()
-    return {"source": "forexfactory" if items else "empty", "count": len(items), "items": items}
+    if items:
+        return {"source": "forexfactory", "count": len(items), "items": items}
+    return {"source": "schedule_fallback", "count": len(FALLBACK_MACRO_NEWS), "items": FALLBACK_MACRO_NEWS}
 
 
 class ChatReq(BaseModel):
@@ -524,7 +555,7 @@ async def api_tts(req: TTSReq):
     if now >= EDGE_TTS_COOLDOWN_UNTIL:
         try:
             communicate = edge_tts.Communicate(clean_text, voice, rate=rate_str)
-            await asyncio.wait_for(communicate.save(tmp.name), timeout=4.5)
+            await asyncio.wait_for(communicate.save(tmp.name), timeout=3.5)
             if os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 200:
                 with open(tmp.name, "rb") as f:
                     audio_bytes = f.read()
