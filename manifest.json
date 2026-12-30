@@ -1,13 +1,13 @@
 {
   "id": "/",
-  "name": "PipSense AI — ফরেক্স লার্নিং ও ডেমো টার্মিনাল",
-  "short_name": "PipSense AI",
-  "description": "রিয়েল-টাইম ফরেক্স চার্ট, বাংলা AI ভয়েস টিউটর ও ডেমো প্র্যাকটিস অ্যাপ",
+  "name": "TRADING SENCE — প্রিমিয়াম ফরেক্স টার্মিনাল",
+  "short_name": "TRADING SENCE",
+  "description": "প্রিমিয়াম রিয়েল-টাইম ফরেক্স চার্ট, লাইভ বাংলা AI টিউটর ও ডেমো টার্মিনাল",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#0b0e14",
-  "theme_color": "#10b981",
+  "background_color": "#070b12",
+  "theme_color": "#0b0f17",
   "orientation": "any",
   "icons": [
     {
