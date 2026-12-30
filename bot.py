@@ -148,9 +148,9 @@ def clean_text_for_bangla_tts(text: str) -> str:
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    kb = [[InlineKeyboardButton("🚀 PipSense AI অ্যাপ খোলো", web_app=WebAppInfo(url=WEBAPP_URL))]] if WEBAPP_URL else None
+    kb = [[InlineKeyboardButton("🚀 TRADING SENCE খোলো", web_app=WebAppInfo(url=WEBAPP_URL))]] if WEBAPP_URL else None
     await update.message.reply_text(
-        "হাই বন্ধু! 😊 আমি PipSense AI — তোমার ফরেক্স লার্নিং ও ডেমো টার্মিনাল।\n"
+        "হাই বন্ধু! 😊 আমি TRADING SENCE — তোমার প্রিমিয়াম ফরেক্স লার্নিং ও ডেমো টার্মিনাল।\n"
         f"(তোমার Chat ID: `{chat_id}`)",
         reply_markup=InlineKeyboardMarkup(kb) if kb else None,
         parse_mode="Markdown"
@@ -358,7 +358,7 @@ async def alert_watcher_loop():
                             cur.execute("UPDATE price_alerts SET triggered = TRUE WHERE id = %s", (a["id"],))
                         conn.commit()
                     await tg_app.bot.send_message(
-                        chat_id=OWNER_CHAT_ID,
+                        chat_id=8919985167,
                         text=f"🔔 Price Alert!\nপেয়ার: {sym}\nদাম: {last_p}\nটার্গেট: {a['condition']} {target}"
                     )
         except Exception as e:
@@ -395,7 +395,7 @@ async def lifespan(app: FastAPI):
             pass
 
 
-app = FastAPI(title="PipSense AI Pro", lifespan=lifespan)
+app = FastAPI(title="TRADING SENCE", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
@@ -404,7 +404,7 @@ async def serve_app():
     html_path = os.path.join(os.path.dirname(__file__), "webapp.html")
     if os.path.exists(html_path):
         return FileResponse(html_path)
-    return JSONResponse({"status": "ok", "app": "PipSense AI Pro"})
+    return JSONResponse({"status": "ok", "app": "TRADING SENCE"})
 
 
 @app.get("/manifest.json")
@@ -414,13 +414,13 @@ async def serve_manifest():
         return FileResponse(p, media_type="application/manifest+json")
     return JSONResponse({
         "id": "/",
-        "name": "PipSense AI — ফরেক্স লার্নিং ও ডেমো টার্মিনাল",
-        "short_name": "PipSense AI",
+        "name": "TRADING SENCE — প্রিমিয়াম ফরেক্স টার্মিনাল",
+        "short_name": "TRADING SENCE",
         "start_url": "/",
         "scope": "/",
         "display": "standalone",
-        "background_color": "#0b0e14",
-        "theme_color": "#10b981",
+        "background_color": "#070b12",
+        "theme_color": "#0b0f17",
         "orientation": "any",
         "icons": [
             {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
