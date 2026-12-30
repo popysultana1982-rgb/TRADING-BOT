@@ -396,14 +396,36 @@ async def serve_manifest():
     if os.path.exists(p):
         return FileResponse(p, media_type="application/manifest+json")
     return JSONResponse({
-        "name": "PipSense AI — Forex Learning Lab",
+        "id": "/",
+        "name": "PipSense AI — ফরেক্স লার্নিং ও ডেমো টার্মিনাল",
         "short_name": "PipSense AI",
         "start_url": "/",
+        "scope": "/",
         "display": "standalone",
         "background_color": "#0b0e14",
         "theme_color": "#10b981",
-        "orientation": "any"
+        "orientation": "any",
+        "icons": [
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
+        ]
     })
+
+
+@app.get("/icon-192.png")
+async def serve_icon_192():
+    p = os.path.join(os.path.dirname(__file__), "icon-192.png")
+    if os.path.exists(p):
+        return FileResponse(p, media_type="image/png")
+    raise HTTPException(status_code=404, detail="icon-192.png not found")
+
+
+@app.get("/icon-512.png")
+async def serve_icon_512():
+    p = os.path.join(os.path.dirname(__file__), "icon-512.png")
+    if os.path.exists(p):
+        return FileResponse(p, media_type="image/png")
+    raise HTTPException(status_code=404, detail="icon-512.png not found")
 
 
 @app.get("/sw.js")
@@ -475,52 +497,67 @@ class TTSReq(BaseModel):
     rate: float = 1.0
 
 
+TTS_CACHE: dict[str, bytes] = {}
+TTS_CACHE_ORDER: list[str] = []
+EDGE_TTS_COOLDOWN_UNTIL = 0.0
+
+
 @app.post("/api/tts")
 async def api_tts(req: TTSReq):
+    global EDGE_TTS_COOLDOWN_UNTIL
     voice = "bn-BD-NabanitaNeural" if req.gender == "female" else "bn-BD-PradeepNeural"
     pct = int((max(0.75, min(1.35, req.rate)) - 1.0) * 100)
     rate_str = f"+{pct}%" if pct >= 0 else f"{pct}%"
-    clean_text = clean_text_for_bangla_tts(req.text)
+    clean_text = clean_text_for_bangla_tts(req.text)[:450].strip()
     if not clean_text:
         raise HTTPException(status_code=400, detail="Empty text")
+
+    cache_key = f"{voice}|{rate_str}|{clean_text}"
+    if cache_key in TTS_CACHE:
+        return Response(content=TTS_CACHE[cache_key], media_type="audio/mpeg", headers={"X-TTS-Cache": "HIT"})
 
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
     tmp.close()
 
-    tts_ok = False
-    try:
-        communicate = edge_tts.Communicate(clean_text, voice, rate=rate_str)
-        await communicate.save(tmp.name)
-        if os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 200:
-            tts_ok = True
-    except Exception as e:
-        logger.warning("edge-tts failed (%s), using gTTS fallback...", e)
+    audio_bytes = None
+    now = time.time()
+    if now >= EDGE_TTS_COOLDOWN_UNTIL:
+        try:
+            communicate = edge_tts.Communicate(clean_text, voice, rate=rate_str)
+            await asyncio.wait_for(communicate.save(tmp.name), timeout=4.5)
+            if os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 200:
+                with open(tmp.name, "rb") as f:
+                    audio_bytes = f.read()
+        except Exception as e:
+            EDGE_TTS_COOLDOWN_UNTIL = now + 600  # 10 min fast-fallback cooldown
+            logger.warning("edge-tts slow/failed (%s); switching to fast gTTS for 10m", e)
 
-    if not tts_ok:
+    if not audio_bytes:
         try:
             from gtts import gTTS
             def _make_gtts():
                 gTTS(text=clean_text, lang="bn", slow=False).save(tmp.name)
-            await asyncio.to_thread(_make_gtts)
+            await asyncio.wait_for(asyncio.to_thread(_make_gtts), timeout=8.0)
             if os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 200:
-                tts_ok = True
+                with open(tmp.name, "rb") as f:
+                    audio_bytes = f.read()
         except Exception as e:
             logger.error("gTTS failed: %s", e)
 
-    if not tts_ok:
-        if os.path.exists(tmp.name):
-            os.unlink(tmp.name)
+    if os.path.exists(tmp.name):
+        os.unlink(tmp.name)
+
+    if not audio_bytes:
         raise HTTPException(status_code=500, detail="TTS failed")
 
-    def iterfile():
-        try:
-            with open(tmp.name, "rb") as f:
-                yield from f
-        finally:
-            if os.path.exists(tmp.name):
-                os.unlink(tmp.name)
+    # Save to small in-memory LRU cache (max 60 clips) for instant replay
+    TTS_CACHE[cache_key] = audio_bytes
+    TTS_CACHE_ORDER.append(cache_key)
+    if len(TTS_CACHE_ORDER) > 60:
+        old_k = TTS_CACHE_ORDER.pop(0)
+        TTS_CACHE.pop(old_k, None)
 
-    return StreamingResponse(iterfile(), media_type="audio/mpeg")
+    return Response(content=audio_bytes, media_type="audio/mpeg", headers={"X-TTS-Cache": "MISS"})
 
 
 class AlertReq(BaseModel):
