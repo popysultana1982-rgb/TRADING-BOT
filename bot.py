@@ -1,9 +1,11 @@
 import os
+import re
 import time
 import json
 import asyncio
 import tempfile
 import logging
+from datetime import datetime, timezone, timedelta
 from contextlib import asynccontextmanager
 from typing import Optional, Dict, Any
 
@@ -13,7 +15,7 @@ from psycopg2.extras import RealDictCursor
 import edge_tts
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
@@ -29,13 +31,16 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "")
 WEBAPP_URL = os.getenv("WEBAPP_URL", "")
 OWNER_CHAT_ID = os.getenv("OWNER_CHAT_ID", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 
 tg_app: Optional[Application] = None
 
-# Smart in-memory cache to protect free API quota (8 calls/min, 800/day on Twelve Data)
+# Smart caches
 CANDLE_CACHE: Dict[str, Dict[str, Any]] = {}
 CANDLE_TTL_SEC = 45
 BINANCE_TTL_SEC = 10
+NEWS_CACHE: Dict[str, Any] = {"ts": 0, "items": []}
+NEWS_TTL_SEC = 1800  # 30 minutes
 
 BINANCE_MAP = {
     "BTC/USD": "BTCUSDT",
@@ -44,14 +49,9 @@ BINANCE_MAP = {
     "BNB/USD": "BNBUSDT",
     "XRP/USD": "XRPUSDT",
 }
-
 BINANCE_INTERVAL_MAP = {
-    "1min": "1m",
-    "5min": "5m",
-    "15min": "15m",
-    "1h": "1h",
-    "4h": "4h",
-    "1day": "1d",
+    "1min": "1m", "5min": "5m", "15min": "15m",
+    "1h": "1h", "4h": "4h", "1day": "1d",
 }
 
 
@@ -89,24 +89,68 @@ def init_db():
         logger.error("DB init error: %s", e)
 
 
+def clean_text_for_bangla_tts(text: str) -> str:
+    """Converts numbers, decimals, and Forex terms so TTS speaks cleanly (no 'পুটকি'!)."""
+    t = re.sub(r"<svg[\s\S]*?</svg>", " নিচে একটি ডায়াগ্রাম দেওয়া হয়েছে। ", text, flags=re.IGNORECASE)
+    t = re.sub(r"```[\s\S]*?```", " ", t)
+    t = re.sub(r"[*_`#>|]", " ", t)
+    replacements = [
+        ("XAU/USD", "গোল্ড ইউ এস ডি"),
+        ("XAG/USD", "সিলভার ইউ এস ডি"),
+        ("EUR/USD", "ইউরো ইউ এস ডি"),
+        ("GBP/USD", "পাউন্ড ইউ এস ডি"),
+        ("USD/JPY", "ডলার ইয়েন"),
+        ("BTC/USD", "বিটকয়েন ইউ এস ডি"),
+        ("ETH/USD", "ইথেরিয়াম ইউ এস ডি"),
+        ("WTI/USD", "অয়েল"),
+        ("RSI", "আর এস আই"),
+        ("EMA", "ই এম এ"),
+        ("SMA", "এস এম এ"),
+        ("MACD", "ম্যাকডি"),
+        ("VWAP", "ভি ওয়্যাপ"),
+        ("ADX", "এ ডি এক্স"),
+        ("ATR", "এ টি আর"),
+        ("CCI", "সি সি আই"),
+        ("S/R", "সাপোর্ট ও রেজিস্ট্যান্স"),
+        ("SL", "স্টপ লস"),
+        ("TP", "টেক প্রফিট"),
+        ("RR", "রিস্ক রিওয়ার্ড"),
+        ("PnL", "প্রফিট অ্যান্ড লস"),
+        ("NFP", "এন এফ পি"),
+        ("CPI", "সি পি আই"),
+        ("FOMC", "এফ ও এম সি"),
+        ("USD", "ডলার"),
+        ("EUR", "ইউরো"),
+        ("GBP", "পাউন্ড"),
+        ("JPY", "ইয়েন"),
+        ("BD Time", "বাংলাদেশ সময়"),
+    ]
+    for k, v in replacements:
+        t = re.sub(rf"\b{re.escape(k)}\b", v, t, flags=re.IGNORECASE)
+
+    # Convert decimal point between digits into " পয়েন্ট " so TTS never reads it awkwardly
+    t = re.sub(r"(\d)\.(\d)", r"\1 পয়েন্ট \2", t)
+    t = t.replace("$", " ডলার ").replace("%", " পারসেন্ট ")
+    t = t.replace("1:2", " এক অনুপাত দুই ")
+    t = t.replace("1:", " এক অনুপাত ")
+    t = re.sub(r"[•→←⤢⤡★☆⚡🎯🔥🎙️📚📒⚙️🔐💰🎛️📊🧠💡✅❌⚠️🎉😊😅🤔]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:750]
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    if WEBAPP_URL:
-        kb = [[InlineKeyboardButton("🚀 PipSense AI অ্যাপ খোলো", web_app=WebAppInfo(url=WEBAPP_URL))]]
-        reply_markup = InlineKeyboardMarkup(kb)
-    else:
-        reply_markup = None
+    kb = [[InlineKeyboardButton("🚀 PipSense AI অ্যাপ খোলো", web_app=WebAppInfo(url=WEBAPP_URL))]] if WEBAPP_URL else None
     await update.message.reply_text(
-        "হাই বন্ধু! 😊 আমি PipSense AI — তোমার পার্সোনাল ফরেক্স লার্নিং ও ডেমো ল্যাব।\n"
-        "নিচের বাটনে চাপ দিয়ে লাইভ চার্ট, নাবা (বাংলা ভয়েস টিউটর), ড্রয়িং টুলস ও লিসন শুরু করো!\n"
+        "হাই বন্ধু! 😊 আমি PipSense AI — তোমার ফরেক্স লার্নিং ও ডেমো টার্মিনাল।\n"
         f"(তোমার Chat ID: `{chat_id}`)",
-        reply_markup=reply_markup,
+        reply_markup=InlineKeyboardMarkup(kb) if kb else None,
         parse_mode="Markdown"
     )
 
 
 async def cmd_recap(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = "চলো আগের দিনের পড়াটা একটু রিক্যাপ করি! PipSense AI অ্যাপে গিয়ে 'ভয়েস লার্নিং শুরু' চাপো।"
+    msg = "চলো আগের দিনের পড়াটা একটু রিক্যাপ করি! অ্যাপে ঢুকে রিক্যাপ শুরু করো।"
     if DATABASE_URL:
         try:
             with get_db() as conn:
@@ -114,11 +158,7 @@ async def cmd_recap(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     cur.execute("SELECT last_lesson_id, xp, streak FROM user_progress WHERE user_id='owner'")
                     row = cur.fetchone()
                     if row:
-                        msg = (
-                            f"📚 তোমার সর্বশেষ লিসন নম্বর: {row['last_lesson_id']}\n"
-                            f"⭐ মোট XP: {row['xp']} | 🔥 স্ট্রিক: {row['streak']} দিন\n"
-                            "চলো আজকে আরও ৫ মিনিট প্র্যাকটিস করি!"
-                        )
+                        msg = f"📚 সর্বশেষ লিসন: {row['last_lesson_id']} | ⭐ XP: {row['xp']} | 🔥 স্ট্রিক: {row['streak']} দিন"
         except Exception as e:
             logger.error("Recap error: %s", e)
     await update.message.reply_text(msg)
@@ -126,21 +166,34 @@ async def cmd_recap(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def ask_gemini(prompt: str, chart_context: str = "", image_base64: str = "", image_mime: str = "image/jpeg", mode: str = "tutor") -> str:
     if not GEMINI_API_KEY:
-        return "Render-এ GEMINI_API_KEY সেট করা নেই। Google AI Studio থেকে ফ্রি key বসিয়ে দাও!"
+        return "Render-এ GEMINI_API_KEY সেট করা নেই।"
 
+    diagram_rule = (
+        "যদি ইউজার ছবি, ডায়াগ্রাম বা চিত্র দিয়ে বোঝাতে বলে, অথবা কোনো ভিজ্যুয়াল কনসেপ্ট বোঝাতে ডায়াগ্রাম সত্যিই কাজে লাগে, "
+        "তাহলে পরিষ্কার ইনলাইন `<svg viewBox=\"0 0 360 180\" ...>...</svg>` ডায়াগ্রাম তৈরি করে উত্তরের সাথে দাও (ডার্ক ব্যাকগ্রাউন্ড #0d1117, সবুজ #10b981, লাল #ef4444, সাদা/হালকা টেক্সট)।"
+    )
     if mode == "reexplain":
         sys_prompt = (
-            "তুমি নাবা, একজন বন্ধুত্বপূর্ণ মেয়ে বাংলা ফরেক্স ট্রেডিং টিউটর। "
-            "ইউজার আগের ব্যাখ্যা বুঝতে পারেনি। এবার সম্পূর্ণ নতুনভাবে, দৈনন্দিন জীবনের (যেমন বাজার, দোকান, ক্রিকেট বা রিকশা ভাড়া) "
-            "খুব সহজ ১টি উদাহরণ দিয়ে ছোট ও স্পষ্ট বাংলায় বোঝাও। শেষে জিজ্ঞেস করো এবার বুঝতে পেরেছে কি না। "
-            f"{chart_context}"
+            "তুমি নাবা, একজন বন্ধুত্বপূর্ণ ও বুদ্ধিমতী মেয়ে বাংলা ফরেক্স ট্রেডিং টিউটর। "
+            "ইউজার আগের কথা বুঝতে পারেনি। এবার সম্পূর্ণ নতুনভাবে ও দৈনন্দিন জীবনের সহজ উদাহরণে শুদ্ধ, স্পষ্ট ও স্বাভাবিক বাংলায় বোঝাও। "
+            "ইংরেজি টার্মের অর্থ পাশে বাংলায় বলো। " + diagram_rule + " " + chart_context
+        )
+    elif mode == "diagram":
+        sys_prompt = (
+            "তুমি নাবা, একজন বাংলা ফরেক্স ট্রেডিং টিউটর। "
+            "ইউজারের প্রশ্নের জন্য অবশ্যই একটি পরিষ্কার ও সুন্দর `<svg viewBox=\"0 0 360 190\" xmlns=\"http://www.w3.org/2000/svg\">...</svg>` "
+            "ডায়াগ্রাম বানাও এবং নিচে সহজ বাংলায় ৩–৪ লাইনে ব্যাখ্যা দাও। " + chart_context
+        )
+    elif mode == "news":
+        sys_prompt = (
+            "তুমি নাবা, একজন বাংলা ফরেক্স ট্রেডিং টিউটর। "
+            "প্রদত্ত ইকোনমিক নিউজটি সহজ বাংলায় বোঝাও: ১) এই নিউজটা কী? ২) এর প্রভাবে সংশ্লিষ্ট কারেন্সি/গোল্ড কীভাবে নড়তে পারে? ৩) নতুন ট্রেডারদের এই সময় কী করা উচিত? সংক্ষেপে গুছিয়ে বলো।"
         )
     else:
         sys_prompt = (
-            "তুমি নাবা, একজন বন্ধুত্বপূর্ণ ও স্মার্ট মেয়ে বাংলা ফরেক্স ট্রেডিং টিউটর। "
-            "একদম সহজ ও ক্যাজুয়াল বাংলায় উত্তর দাও (বড় প্যারাগ্রাফ লিখবে না, গুছিয়ে ছোট করে বলবে)। "
-            "প্রতি উত্তরের শেষে ১টি ছোট উল্টো প্রশ্ন করো যাতে ইউজার নিজে চিন্তা করে শেখে। "
-            f"{chart_context}"
+            "তুমি নাবা, একজন বন্ধুত্বপূর্ণ, স্মার্ট ও স্বাভাবিক মেয়ে বাংলা ফরেক্স ট্রেডিং টিউটর। "
+            "একদম মানুষের মতো শুদ্ধ ও প্রাঞ্জল বাংলায় উত্তর দাও। অপ্রয়োজনীয় বড় প্যারাগ্রাফ লিখবে না। "
+            "শেষে ১টি ছোট চিন্তা করার মতো উল্টো প্রশ্ন করো। " + diagram_rule + " " + chart_context
         )
 
     parts = [{"text": f"{sys_prompt}\n\nইউজার: {prompt}"}]
@@ -148,70 +201,72 @@ async def ask_gemini(prompt: str, chart_context: str = "", image_base64: str = "
         clean_b64 = image_base64.split(",", 1)[-1]
         parts.append({"inline_data": {"mime_type": image_mime or "image/jpeg", "data": clean_b64}})
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key={GEMINI_API_KEY}"
+    # Use active model (default gemini-3.5-flash; fallback to gemini-3.5-flash-lite if needed)
+    models_to_try = [GEMINI_MODEL]
+    for fb in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+        if fb not in models_to_try:
+            models_to_try.append(fb)
+
     payload = {"contents": [{"parts": parts}]}
-    try:
-        async with httpx.AsyncClient(timeout=35) as client:
-            r = await client.post(url, json=payload)
-            if r.status_code != 200:
-                return f"Gemini API এরর ({r.status_code}): অনুগ্রহ করে Key বা কোটা চেক করো।"
-            data = r.json()
-            return data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "উত্তর পাওয়া যায়নি।")
-    except Exception as e:
-        return f"কানেকশন এরর: {str(e)}"
+    last_err = ""
+    async with httpx.AsyncClient(timeout=40) as client:
+        for mdl in models_to_try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={GEMINI_API_KEY}"
+            try:
+                r = await client.post(url, json=payload)
+                if r.status_code == 200:
+                    data = r.json()
+                    txt = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                    if txt:
+                        return txt
+                last_err = f"{mdl} -> {r.status_code}"
+                if r.status_code not in (404, 429, 503):
+                    break
+            except Exception as e:
+                last_err = str(e)
+    return f"Gemini API এরর ({last_err})। অনুগ্রহ করে Render-এ GEMINI_API_KEY চেক করো।"
 
 
 async def handle_tg_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text or ""
-    reply = await ask_gemini(text)
-    await update.message.reply_text(reply)
+    reply = await ask_gemini(update.message.text or "")
+    plain = re.sub(r"<svg[\s\S]*?</svg>", "[ডায়াগ্রাম অ্যাপে দেখো]", reply, flags=re.IGNORECASE)
+    await update.message.reply_text(plain[:4000])
 
 
-async def fetch_binance_candles(symbol: str, interval: str, outputsize: int = 70):
+async def fetch_binance_candles(symbol: str, interval: str, outputsize: int = 120):
     b_sym = BINANCE_MAP.get(symbol)
     if not b_sym:
         return None
     b_int = BINANCE_INTERVAL_MAP.get(interval, "5m")
     url = "https://api.binance.com/api/v3/klines"
-    params = {"symbol": b_sym, "interval": b_int, "limit": min(120, max(20, outputsize))}
+    params = {"symbol": b_sym, "interval": b_int, "limit": min(250, max(40, outputsize))}
     async with httpx.AsyncClient(timeout=15) as client:
         r = await client.get(url, params=params)
         if r.status_code != 200:
             return None
-        rows = r.json()
-        candles = []
-        for row in rows:
-            candles.append({
-                "t": int(row[0]),
-                "o": float(row[1]),
-                "h": float(row[2]),
-                "l": float(row[3]),
-                "c": float(row[4]),
-            })
+        candles = [
+            {"t": int(row[0]), "o": float(row[1]), "h": float(row[2]), "l": float(row[3]), "c": float(row[4]), "v": float(row[5])}
+            for row in r.json()
+        ]
         return {"source": "live_binance", "symbol": symbol, "interval": interval, "candles": candles}
 
 
-async def fetch_twelvedata_candles(symbol: str, interval: str, outputsize: int = 70):
+async def fetch_twelvedata_candles(symbol: str, interval: str, outputsize: int = 120):
     if not TWELVE_DATA_API_KEY:
         return {"source": "no_key", "message": "Render-এ TWELVE_DATA_API_KEY সেট করা নেই।", "candles": []}
     url = "https://api.twelvedata.com/time_series"
     params = {
-        "symbol": symbol,
-        "interval": interval,
-        "outputsize": min(100, max(20, outputsize)),
-        "timezone": "Asia/Dhaka",
-        "format": "JSON",
-        "apikey": TWELVE_DATA_API_KEY
+        "symbol": symbol, "interval": interval,
+        "outputsize": min(180, max(40, outputsize)),
+        "timezone": "Asia/Dhaka", "format": "JSON", "apikey": TWELVE_DATA_API_KEY
     }
     async with httpx.AsyncClient(timeout=20) as client:
         r = await client.get(url, params=params)
         data = r.json()
         if "values" not in data:
-            return {"source": "api_error", "message": data.get("message", "Twelve Data error / limit reached"), "candles": []}
+            return {"source": "api_error", "message": data.get("message", "Twelve Data error"), "candles": []}
         candles = []
         for row in reversed(data["values"]):
-            # Parse Bangladesh timestamp string safely to epoch ms
-            from datetime import datetime, timezone, timedelta
             dt_str = row["datetime"]
             try:
                 fmt = "%Y-%m-%d %H:%M:%S" if " " in dt_str else "%Y-%m-%d"
@@ -220,17 +275,49 @@ async def fetch_twelvedata_candles(symbol: str, interval: str, outputsize: int =
             except Exception:
                 ts = int(time.time() * 1000)
             candles.append({
-                "t": ts,
-                "o": float(row["open"]),
-                "h": float(row["high"]),
-                "l": float(row["low"]),
-                "c": float(row["close"]),
+                "t": ts, "o": float(row["open"]), "h": float(row["high"]),
+                "l": float(row["low"]), "c": float(row["close"]),
+                "v": float(row.get("volume", 0) or 0)
             })
         return {"source": "live_twelvedata", "symbol": symbol, "interval": interval, "candles": candles}
 
 
+async def fetch_forexfactory_news():
+    now = time.time()
+    if NEWS_CACHE["items"] and (now - NEWS_CACHE["ts"] < NEWS_TTL_SEC):
+        return NEWS_CACHE["items"]
+    url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+    items = []
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200:
+                raw = r.json()
+                bd_tz = timezone(timedelta(hours=6))
+                for ev in raw:
+                    dt_raw = ev.get("date", "")
+                    bd_str = dt_raw
+                    try:
+                        dt = datetime.fromisoformat(dt_raw.replace("Z", "+00:00")).astimezone(bd_tz)
+                        bd_str = dt.strftime("%a %d %b, %I:%M %p BD")
+                    except Exception:
+                        pass
+                    items.append({
+                        "title": ev.get("title", ""),
+                        "country": ev.get("country", "ALL"),
+                        "impact": ev.get("impact", "Low"),
+                        "date_bd": bd_str,
+                        "forecast": ev.get("forecast", ""),
+                        "previous": ev.get("previous", "")
+                    })
+                NEWS_CACHE["ts"] = now
+                NEWS_CACHE["items"] = items
+    except Exception as e:
+        logger.warning("ForexFactory news fetch error: %s", e)
+    return NEWS_CACHE["items"]
+
+
 async def alert_watcher_loop():
-    """Checks pending price alerts every 60s without wasting Twelve Data quota."""
     while True:
         await asyncio.sleep(60)
         if not DATABASE_URL or not tg_app or not OWNER_CHAT_ID:
@@ -255,8 +342,7 @@ async def alert_watcher_loop():
                         conn.commit()
                     await tg_app.bot.send_message(
                         chat_id=OWNER_CHAT_ID,
-                        text=f"🔔 **Price Alert Triggered!**\nপেয়ার: {sym}\nবর্তমান দাম: {last_p}\nটার্গেট ছিল: {a['condition']} {target}\n{a.get('note', '')}",
-                        parse_mode="Markdown"
+                        text=f"🔔 Price Alert!\nপেয়ার: {sym}\nদাম: {last_p}\nটার্গেট: {a['condition']} {target}"
                     )
         except Exception as e:
             logger.error("Alert watcher error: %s", e)
@@ -277,7 +363,7 @@ async def lifespan(app: FastAPI):
             await tg_app.start()
             asyncio.create_task(tg_app.updater.start_polling(drop_pending_updates=True))
             watcher_task = asyncio.create_task(alert_watcher_loop())
-            logger.info("Telegram bot polling & alert watcher started.")
+            logger.info("Telegram bot polling started.")
         except Exception as e:
             logger.error("Telegram init error: %s", e)
     yield
@@ -292,7 +378,7 @@ async def lifespan(app: FastAPI):
             pass
 
 
-app = FastAPI(title="PipSense AI Server", lifespan=lifespan)
+app = FastAPI(title="PipSense AI Pro", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
@@ -301,13 +387,38 @@ async def serve_app():
     html_path = os.path.join(os.path.dirname(__file__), "webapp.html")
     if os.path.exists(html_path):
         return FileResponse(html_path)
-    return JSONResponse({"status": "ok", "app": "PipSense AI", "note": "Upload webapp.html alongside bot.py"})
+    return JSONResponse({"status": "ok", "app": "PipSense AI Pro"})
+
+
+@app.get("/manifest.json")
+async def serve_manifest():
+    p = os.path.join(os.path.dirname(__file__), "manifest.json")
+    if os.path.exists(p):
+        return FileResponse(p, media_type="application/manifest+json")
+    return JSONResponse({
+        "name": "PipSense AI — Forex Learning Lab",
+        "short_name": "PipSense AI",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#0b0e14",
+        "theme_color": "#10b981",
+        "orientation": "any"
+    })
+
+
+@app.get("/sw.js")
+async def serve_sw():
+    p = os.path.join(os.path.dirname(__file__), "sw.js")
+    if os.path.exists(p):
+        return FileResponse(p, media_type="application/javascript")
+    return Response("self.addEventListener('fetch', () => {});", media_type="application/javascript")
 
 
 @app.get("/health")
 async def health():
     return {
         "status": "alive",
+        "gemini_model": GEMINI_MODEL,
         "twelvedata_configured": bool(TWELVE_DATA_API_KEY),
         "gemini_configured": bool(GEMINI_API_KEY),
         "db_configured": bool(DATABASE_URL),
@@ -315,7 +426,7 @@ async def health():
 
 
 @app.get("/api/candles")
-async def get_candles(symbol: str = "EUR/USD", interval: str = "5min", outputsize: int = 70):
+async def get_candles(symbol: str = "EUR/USD", interval: str = "5min", outputsize: int = 120):
     symbol = symbol.strip().upper()
     cache_key = f"{symbol}_{interval}"
     ttl = BINANCE_TTL_SEC if symbol in BINANCE_MAP else CANDLE_TTL_SEC
@@ -336,6 +447,12 @@ async def get_candles(symbol: str = "EUR/USD", interval: str = "5min", outputsiz
     if data.get("candles"):
         CANDLE_CACHE[cache_key] = {"ts": now, "data": data}
     return data
+
+
+@app.get("/api/news")
+async def api_news():
+    items = await fetch_forexfactory_news()
+    return {"source": "forexfactory" if items else "empty", "count": len(items), "items": items}
 
 
 class ChatReq(BaseModel):
@@ -361,16 +478,15 @@ class TTSReq(BaseModel):
 @app.post("/api/tts")
 async def api_tts(req: TTSReq):
     voice = "bn-BD-NabanitaNeural" if req.gender == "female" else "bn-BD-PradeepNeural"
-    pct = int((max(0.7, min(1.4, req.rate)) - 1.0) * 100)
+    pct = int((max(0.75, min(1.35, req.rate)) - 1.0) * 100)
     rate_str = f"+{pct}%" if pct >= 0 else f"{pct}%"
-    clean_text = req.text.replace("*", "").replace("#", "").replace("`", "").strip()[:700]
+    clean_text = clean_text_for_bangla_tts(req.text)
     if not clean_text:
         raise HTTPException(status_code=400, detail="Empty text")
 
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
     tmp.close()
 
-    # 1) Try Edge-TTS first (most natural Bengali female/male voice)
     tts_ok = False
     try:
         communicate = edge_tts.Communicate(clean_text, voice, rate=rate_str)
@@ -378,9 +494,8 @@ async def api_tts(req: TTSReq):
         if os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 200:
             tts_ok = True
     except Exception as e:
-        logger.warning("edge-tts failed (%s), switching to gTTS Bengali fallback...", e)
+        logger.warning("edge-tts failed (%s), using gTTS fallback...", e)
 
-    # 2) Guaranteed Bengali fallback using gTTS (no 403 block on Render)
     if not tts_ok:
         try:
             from gtts import gTTS
@@ -390,12 +505,12 @@ async def api_tts(req: TTSReq):
             if os.path.exists(tmp.name) and os.path.getsize(tmp.name) > 200:
                 tts_ok = True
         except Exception as e:
-            logger.error("gTTS fallback also failed: %s", e)
+            logger.error("gTTS failed: %s", e)
 
     if not tts_ok:
         if os.path.exists(tmp.name):
             os.unlink(tmp.name)
-        raise HTTPException(status_code=500, detail="All Bengali TTS engines failed")
+        raise HTTPException(status_code=500, detail="TTS failed")
 
     def iterfile():
         try:
@@ -422,14 +537,13 @@ async def api_list_alerts():
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM price_alerts ORDER BY id DESC LIMIT 20")
-            rows = cur.fetchall()
-    return {"alerts": rows}
+            return {"alerts": cur.fetchall()}
 
 
 @app.post("/api/alerts")
 async def api_add_alert(req: AlertReq):
     if not DATABASE_URL:
-        return {"ok": False, "message": "DATABASE_URL সেট করা নেই।"}
+        return {"ok": False}
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -439,19 +553,6 @@ async def api_add_alert(req: AlertReq):
             row_id = cur.fetchone()["id"]
         conn.commit()
     return {"ok": True, "id": row_id}
-
-
-@app.get("/api/settings")
-async def api_get_settings():
-    if not DATABASE_URL:
-        return {"settings": None, "progress": None}
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT * FROM app_settings WHERE id=1")
-            s = cur.fetchone()
-            cur.execute("SELECT * FROM user_progress WHERE user_id='owner'")
-            p = cur.fetchone()
-    return {"settings": s, "progress": p}
 
 
 class JournalReq(BaseModel):
@@ -482,5 +583,4 @@ async def api_add_journal(req: JournalReq):
 
 if __name__ == "__main__":
     import uvicorn
-    port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("bot:app", host="0.0.0.0", port=port)
+    uvicorn.run("bot:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
